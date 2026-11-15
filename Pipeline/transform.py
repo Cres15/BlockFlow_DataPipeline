@@ -65,6 +65,13 @@ TRANSFORM_VERSION = "1.1.0"
 SKIPPED = "SKIPPED"
 # Rejection-rate threshold, fixed in advance (not tuned after seeing results).
 REJECTION_RATE_LIMIT = 0.05
+# Outlier rule (non-critical): with at least OUTLIER_MIN_ROWS rows, a value more than
+# OUTLIER_FACTOR times the batch median is flagged and the batch is held for review.
+OUTLIER_FACTOR = 10
+OUTLIER_MIN_ROWS = 5
+# Personal fields that must never be copied into the rejected-row log. Use source_row or
+# record_id to look the record up in the source file or in blockflow.db instead.
+PII_COLUMNS = {"customer_name", "phone_number"}
 # Read-only lookup of parent keys (stocks.stock_id, users.user_id). Optional.
 DB_PATH = Path(os.environ.get("BLOCKFLOW_DB", BASE_DIR / "blockflow.db"))
 
@@ -164,6 +171,7 @@ CHECK_IDS = {
     "Aggregate Reconciliation": "V-08",
     "Output Completeness": "V-09",
     "Rejection Rate": "V-10",
+    "Value Outliers": "V-11",
 }
 
 log = logging.getLogger("blockflow.transform")
@@ -225,12 +233,6 @@ def _text_value(text: str, kind: str) -> str | None:
 
 def _representation(kind: str, value) -> str:
     return format(value, "f") if kind == "dec" else str(value)
-
-
-def _mask(value) -> str:
-    """Quarantine files keep only the last 4 characters of a phone number."""
-    text = "" if value is None else str(value)
-    return text if len(text) <= 4 else "*" * (len(text) - 4) + text[-4:]
 
 
 # --------------------------------------------------------------------------- #
@@ -388,13 +390,22 @@ def clean_table(domain: str, df: pd.DataFrame, parents: dict, batch_id: str) -> 
     order = ([pk] if has_pk else []) + spec["order"]
     clean = pd.DataFrame(out)[order].reset_index(drop=True)
 
-    # Quarantine rows: original values plus batch ID, rule ID(s), and reason(s)
-    removed = original.iloc[removed_idx].copy()
-    if "phone_number" in removed.columns:
-        removed["phone_number"] = removed["phone_number"].map(_mask)
-    removed["batch_id"] = batch_id
-    removed["rule_id"] = ["; ".join(r for r, _ in reasons[i]) for i in removed_idx]
-    removed["rejection_reason"] = ["; ".join(t for _, t in reasons[i]) for i in removed_idx]
+    # Quarantine rows (rejected-row log): where the row came from, which rule rejected it and
+    # why. Personal fields (customer name, phone number) are NOT copied; look the record up
+    # through source_row / record_id. The other business values are kept for review.
+    src = (original["source_row"].tolist() if "source_row" in original.columns
+           else [str(i + 1) for i in range(n_in)])
+    removed = pd.DataFrame({
+        "table": domain,
+        "batch_id": batch_id,
+        "source_row": [src[i] for i in removed_idx],
+        "record_id": [str(original[pk].iloc[i]) if has_pk else "" for i in removed_idx],
+        "rule_id": ["; ".join(dict.fromkeys(r for r, _ in reasons[i])) for i in removed_idx],
+        "rejection_reason": ["; ".join(dict.fromkeys(t for _, t in reasons[i])) for i in removed_idx],
+    })
+    keep_cols = [c for c in work_cols if c not in PII_COLUMNS and c != pk]
+    for col in keep_cols:
+        removed[col] = [original[col].iloc[i] for i in removed_idx]
 
     # Counts: rules applied (retained rows modified, or rows rejected) and the profile
     rule_rows: dict[str, set[int]] = {}
@@ -458,6 +469,8 @@ def transform_tables(frames: dict, batch_id: str) -> dict:
     parents = load_lookups()
     results = {}
     for domain in TABLES:
+        if domain not in frames:        # N/A for this day: nothing to transform
+            continue
         results[domain] = clean_table(domain, frames[domain], parents, batch_id)
         if domain == "stocks" and parents["stock_ids"] is not None and results[domain]["has_pk"]:
             batch_keys = {int(v) for v in results[domain]["df"]["stock_id"].dropna()}
@@ -486,7 +499,10 @@ def input_problems(extraction: dict, approved_after_review: bool) -> list[str]:
     if not (status == "APPROVED" or (approved_after_review and status == "MANUAL REVIEW")):
         problems.append(f"extraction status is {status!r}, not APPROVED")
     frames = extraction.get("dataframes") or {}
+    na = set((extraction.get("metadata") or {}).get("not_applicable") or [])
     for domain, spec in TABLES.items():
+        if domain in na:
+            continue
         frame = frames.get(domain)
         if not isinstance(frame, pd.DataFrame):
             problems.append(f"{domain} DataFrame missing")
@@ -531,8 +547,29 @@ def schema_problems(domain: str, df: pd.DataFrame, has_pk: bool) -> list[str]:
     return problems
 
 
+def outliers(domain: str, df: pd.DataFrame) -> list[str]:
+    """V-11: values far above the batch median (price/amount and quantity columns)."""
+    flagged = []
+    if len(df) < OUTLIER_MIN_ROWS:
+        return flagged
+    for col in (TABLES[domain]["positive"]):
+        values = sorted(Decimal(v) for v in df[col].tolist() if not pd.isna(v))
+        if len(values) < OUTLIER_MIN_ROWS:
+            continue
+        mid = len(values) // 2
+        median = values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+        if median <= 0:
+            continue
+        rows = [i + 1 for i, v in enumerate(df[col].tolist())
+                if not pd.isna(v) and Decimal(v) > median * OUTLIER_FACTOR]
+        if rows:
+            flagged.append(f"{len(rows)} {col} value(s) above {OUTLIER_FACTOR}x the median "
+                           f"{median} (output rows {rows[:5]})")
+    return flagged
+
+
 def validate_table(domain: str, result: dict, parents: dict) -> list[dict]:
-    """V-02 to V-10 for one transformed table."""
+    """V-02 to V-11 for one transformed table."""
     df, stats, has_pk = result["df"], result["stats"], result["has_pk"]
     spec = TABLES[domain]
     checks = []
@@ -568,26 +605,39 @@ def validate_table(domain: str, result: dict, parents: dict) -> list[dict]:
                             f"{orphans} orphan keys" if orphans else
                             f"checked {', '.join(available)}", domain))
 
-    bad = 0
-    for col in spec["positive"]:
-        bad += sum(1 for v in df[col].tolist() if pd.isna(v) or v <= 0)
-    if domain == "sales":
-        bad += sum(
-            1 for q, p, t in zip(df["quantity"].tolist(), df["unit_price"].tolist(),
-                                 df["total_amount"].tolist())
-            if t < 0 or t != (Decimal(q) * p).quantize(TWO_PLACES, rounding=ROUND_HALF_UP))
-    checks.append(check("Business Rules", FAIL if bad else PASS,
-                        f"{bad} rule violations" if bad else "", domain))
+    try:
+        bad = 0
+        for col in spec["positive"]:
+            bad += sum(1 for v in df[col].tolist() if pd.isna(v) or v <= 0)
+        if domain == "sales":
+            bad += sum(
+                1 for q, p, t in zip(df["quantity"].tolist(), df["unit_price"].tolist(),
+                                     df["total_amount"].tolist())
+                if t < 0 or t != (Decimal(q) * p).quantize(TWO_PLACES, rounding=ROUND_HALF_UP))
+        checks.append(check("Business Rules", FAIL if bad else PASS,
+                            f"{bad} rule violations" if bad else "", domain))
+    except (TypeError, ValueError, ArithmeticError) as exc:   # wrong types: fail, never crash
+        checks.append(check("Business Rules", FAIL, f"could not be evaluated: {exc}", domain))
 
     measure = spec["measure"]
-    sum_out = sum((v for v in df[measure].tolist() if not pd.isna(v)), Decimal(0))
-    balanced = stats["sum_in"] == sum_out + stats["sum_rejected"]
-    checks.append(check("Aggregate Reconciliation", PASS if balanced else FAIL,
-                        f"sum({measure}) in={stats['sum_in']} out={sum_out} "
-                        f"rejected={stats['sum_rejected']}", domain))
+    try:
+        sum_out = sum((v for v in df[measure].tolist() if not pd.isna(v)), Decimal(0))
+        balanced = stats["sum_in"] == sum_out + stats["sum_rejected"]
+        checks.append(check("Aggregate Reconciliation", PASS if balanced else FAIL,
+                            f"sum({measure}) in={stats['sum_in']} out={sum_out} "
+                            f"rejected={stats['sum_rejected']}", domain))
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        checks.append(check("Aggregate Reconciliation", FAIL, f"could not be evaluated: {exc}", domain))
 
     checks.append(check("Output Completeness", PASS if stats["rows_out"] > 0 else FAIL,
                         f"{stats['rows_out']} rows after cleaning", domain))
+
+    try:
+        flagged = outliers(domain, df)
+    except (TypeError, ValueError, ArithmeticError):
+        flagged = []                      # wrong types are already reported by V-05, V-07 and V-08
+    checks.append(check("Value Outliers", WARNING if flagged else PASS,
+                        "; ".join(flagged), domain))
 
     rate = stats["rejected"] / stats["rows_in"] if stats["rows_in"] else 0.0
     checks.append(check("Rejection Rate", WARNING if rate > REJECTION_RATE_LIMIT else PASS,
@@ -607,6 +657,7 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
     metadata_in = extraction.get("metadata") if isinstance(extraction.get("metadata"), dict) else {}
     parent_run_id = metadata_in.get("pipeline_run_id")
     window = metadata_in.get("extraction_window")
+    na = list(metadata_in.get("not_applicable") or [])   # domains with no data that day
     batch_id = f"BATCH_{str(window).replace('-', '')}" if window else "BATCH_UNKNOWN"
 
     for directory in (LOGS_DIR, AUDIT_DIR):
@@ -628,7 +679,7 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
         checks.append(check("Input Handover", FAIL, "; ".join(problems)))
         error_message = "INPUT_HANDOVER_FAILED"
     else:
-        checks.append(check("Input Handover", PASS, "3 DataFrames, run metadata, validation summary"))
+        checks.append(check("Input Handover", PASS, f"{3 - len(na)} DataFrames" + (f" (N/A: {', '.join(na)})" if na else "") + ", run metadata, validation summary"))
         try:
             outcome = transform_tables(extraction["dataframes"], batch_id)
         except Exception as exc:  # task failed after its retries, or timed out
@@ -673,14 +724,17 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
         if len(result["removed"]):
             ROW_REJECTED_DIR.mkdir(parents=True, exist_ok=True)
             path = ROW_REJECTED_DIR / f"{run_id}_{domain}_rejected.csv"
-            result["removed"].to_csv(path, index=False, encoding="utf-8")
+            rejected_log = result["removed"].copy()
+            rejected_log.insert(0, "run_id", run_id)
+            rejected_log.to_csv(path, index=False, encoding="utf-8")
             log.warning("Wrote %d quarantined %s rows to %s", len(result["removed"]), domain, path)
 
     summary = {}
     table_status = {}
     for domain in TABLES:
         found = {c["status"] for c in checks if c["domain"] == domain}
-        table_status[domain] = (FAIL if FAIL in found else WARNING if WARNING in found
+        table_status[domain] = ("N/A" if domain in na else
+                                FAIL if FAIL in found else WARNING if WARNING in found
                                 else PASS if found else "NOT RUN")
         summary[f"{domain}_transformation"] = table_status[domain]
     summary["overall_transformation"] = status
@@ -706,6 +760,7 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
         "parent_run_id": parent_run_id,
         "batch_id": batch_id,
         "batch_window": window,
+        "not_applicable": na,
         "transform_version": TRANSFORM_VERSION,
         "status": status,
         "approved_after_review": approved_after_review,
@@ -747,6 +802,8 @@ def load_staged(extraction_run_id: str) -> dict:
         raise ValueError(f"{extraction_run_id} is {metadata.get('status')}, not MANUAL REVIEW")
     frames = {}
     for domain in TABLES:
+        if domain in (metadata.get("not_applicable") or []):
+            continue
         path = STAGING_DIR / f"{extraction_run_id}_{domain}.csv"
         if not path.is_file():
             raise FileNotFoundError(f"Staged file missing: {path}")

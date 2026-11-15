@@ -246,13 +246,14 @@ def load_once(frames: dict) -> dict:
         con.execute("BEGIN IMMEDIATE")          # take the write lock now (max 1 writer)
         try:
             results = {}
-            for table in LOAD_ORDER:
+            order = [t for t in LOAD_ORDER if t in frames]      # N/A tables are not loaded
+            for table in order:
                 results[table] = load_table(con, table, frames[table])
                 log.info("%s: %s | received %d, inserted %d, already present %d",
                          table, results[table]["mode"], results[table]["rows_received"],
                          results[table]["inserted"], results[table]["already_present"])
             # Verification inside the transaction: a problem means nothing is saved.
-            for table in LOAD_ORDER:
+            for table in order:
                 problems = verify_table(con, table, frames[table], results[table])
                 if problems:
                     raise LoadError(f"{table} verification failed: {'; '.join(problems)}")
@@ -305,7 +306,10 @@ def handover_problems(transformed: dict) -> list[str]:
     if transformed.get("status") != "APPROVED":
         problems.append(f"Transform status is {transformed.get('status')}, not APPROVED")
     frames = transformed.get("dataframes") or {}
+    na = set((transformed.get("metadata") or {}).get("not_applicable") or [])
     for table in LOAD_ORDER:
+        if table in na:
+            continue
         df = frames.get(table)
         if not isinstance(df, pd.DataFrame):
             problems.append(f"{table} DataFrame missing")
@@ -346,6 +350,8 @@ def run_load(transformed: dict) -> dict:
             tables, attempts = outcome["tables"], outcome["attempts"]
             row_counts = recount()
             for table, counted in row_counts.items():       # post-commit verification
+                if table not in tables:                     # N/A table: nothing was loaded
+                    continue
                 if counted != tables[table]["rows_after"]:
                     raise LoadError(f"{table}: {counted} rows after commit, "
                                     f"expected {tables[table]['rows_after']}")

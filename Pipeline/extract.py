@@ -27,6 +27,7 @@ import pandas as pd
 os.environ.setdefault("PREFECT_LOGGING_EXTRA_LOGGERS", "blockflow")
 
 from prefect import flow, task  # noqa: E402
+from prefect.schedules import Cron  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -101,6 +102,7 @@ HEADER_MAP = {
 }
 
 PASS, WARNING, FAIL = "PASS", "WARNING", "FAIL"
+NA = "N/A"   # nothing to extract for this domain on this day (no file, or no data rows)
 log = logging.getLogger("blockflow.extract")
 
 
@@ -109,7 +111,7 @@ log = logging.getLogger("blockflow.extract")
 # --------------------------------------------------------------------------- #
 def check(name: str, status: str, detail: str = "", domain: str | None = None) -> dict:
     result = {"check": name, "domain": domain, "status": status, "detail": detail}
-    level = {PASS: logging.INFO, WARNING: logging.WARNING, FAIL: logging.ERROR}[status]
+    level = {PASS: logging.INFO, NA: logging.INFO, WARNING: logging.WARNING, FAIL: logging.ERROR}[status]
     log.log(level, "[%s] %s%s %s", status, name, f" ({domain})" if domain else "", detail)
     return result
 
@@ -130,7 +132,8 @@ def recent_average_rows(domain: str) -> float | None:
             audit = json.loads(audit_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if audit.get("status") == "APPROVED" and domain in audit.get("records_extracted", {}):
+        if (audit.get("status") == "APPROVED" and domain in audit.get("records_extracted", {})
+                and domain not in audit.get("not_applicable", [])):
             counts.append(audit["records_extracted"][domain])
         if len(counts) >= HISTORY_RUNS:
             break
@@ -173,8 +176,11 @@ def extract_domain(domain: str, path: Path, day: date) -> dict:
 
     # ---- File Accessibility -------------------------------------------------
     try:
-        if path.stat().st_size == 0:
-            raise ValueError("file is empty")
+        if path.stat().st_size == 0:     # a zero-byte file means no data for this day
+            checks.append(check("Record Count Integrity", NA,
+                                f"{path.name} is empty: no {domain} for {day}", domain))
+            out["na"] = True
+            return out
         raw_count = count_raw_records(path)
         df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8-sig")
     except Exception as exc:  # unreadable, empty, malformed
@@ -182,6 +188,11 @@ def extract_domain(domain: str, path: Path, day: date) -> dict:
         return out
     checks.append(check("File Accessibility", PASS, path.name, domain))
     out["read"] = raw_count
+    if len(df) == 0 and raw_count == 0:   # header only: no data for this day, not an error
+        checks.append(check("Record Count Integrity", NA,
+                            f"{path.name} has no rows: no {domain} for {day}", domain))
+        out["na"] = True
+        return out
 
     # ---- Header standardization + Columns Exist -----------------------------
     df = df.rename(columns={c: HEADER_MAP.get(c.strip(), c.strip()) for c in df.columns})
@@ -226,7 +237,12 @@ def extract_domain(domain: str, path: Path, day: date) -> dict:
     parsed = pd.to_datetime(df[spec["date_col"]], errors="coerce")
     unparseable = int(parsed.isna().sum())
     in_window = parsed.dt.date == day
-    df = df[in_window].reset_index(drop=True)
+    df = df[in_window]
+    # Keep where each row came from (n-th data row of the file, header excluded) so a
+    # later rejection can be traced back to the source without logging personal data.
+    source_rows = [str(i + 1) for i in df.index]
+    df = df.reset_index(drop=True)
+    df["source_row"] = source_rows
     out["rejected"] = raw_count - len(df)
     out["extracted"] = len(df)
     if unparseable:
@@ -273,6 +289,7 @@ def extraction_flow(target_day: date | None = None) -> dict:
     read: dict[str, int] = {}
     extracted: dict[str, int] = {}
     rejected: dict[str, int] = {}
+    na: list[str] = []          # domains with no data for this day -> reported as N/A, not an error
     error_message = "NONE"
 
     # ---- Source Connection ------------------------------------------------
@@ -288,6 +305,20 @@ def extraction_flow(target_day: date | None = None) -> dict:
     # ---- Per-domain extraction --------------------------------------------
     if source_ok:
         for domain in DOMAINS:
+            expected = ENTRY_DIR / FILE_PATTERN.format(domain=domain, day=day.isoformat())
+            if not expected.is_file() and (REJECTED_DIR / expected.name).is_file():
+                # an earlier failed run moved it away: that is a problem, not "no data"
+                checks.append(check("File Accessibility", FAIL,
+                                    f"{expected.name} was quarantined by an earlier failed run; "
+                                    f"fix it and put it back in entry", domain))
+                error_message = f"QUARANTINED_FILE:{domain}"
+                continue
+            if not expected.is_file():      # no file = nothing recorded that day: N/A, no retries
+                checks.append(check("File Accessibility", NA,
+                                    f"{expected.name} not found: no {domain} for {day}", domain))
+                na.append(domain)
+                read[domain] = extracted[domain] = rejected[domain] = 0
+                continue
             try:
                 path = locate_batch_file(domain, day)  # retried up to 3x by Prefect
             except Exception as exc:
@@ -311,15 +342,21 @@ def extraction_flow(target_day: date | None = None) -> dict:
             read[domain] = result["read"]
             extracted[domain] = result["extracted"]
             rejected[domain] = result["rejected"]
+            if result.get("na"):
+                na.append(domain)
             if result["df"] is not None:
                 frames[domain] = result["df"]
 
         # ---- Domain Completeness ------------------------------------------
-        absent = [d for d in DOMAINS if d not in frames]
+        absent = [d for d in DOMAINS if d not in frames and d not in na]
         if absent:
             checks.append(check("Domain Completeness", FAIL, f"missing domains: {absent}"))
+        elif len(na) == len(DOMAINS):
+            checks.append(check("Domain Completeness", NA, "no data in any file for this day"))
         else:
-            checks.append(check("Domain Completeness", PASS, "stocks, sales, expenses"))
+            have = [d for d in DOMAINS if d in frames]
+            checks.append(check("Domain Completeness", PASS,
+                                ", ".join(have) + (f" (N/A: {', '.join(na)})" if na else "")))
 
     # ---- Execution Completion within Time Limit ----------------------------
     elapsed = time.monotonic() - t0
@@ -330,7 +367,10 @@ def extraction_flow(target_day: date | None = None) -> dict:
 
     # ---- Acceptance decision ----------------------------------------------
     statuses = {c["status"] for c in checks}
-    if FAIL in statuses:
+    if source_ok and FAIL not in statuses and len(na) == len(DOMAINS):
+        status = NA                          # nothing recorded that day: not an error, nothing to load
+        log.info("No data in any file for %s: N/A", day)
+    elif FAIL in statuses:
         status = "REJECTED"
         for domain, path in paths.items():  # quarantine every file from a failed run
             domain_failed = any(c["domain"] == domain and c["status"] == FAIL for c in checks)
@@ -358,6 +398,7 @@ def extraction_flow(target_day: date | None = None) -> dict:
         "records_read": read,
         "records_extracted": extracted,
         "records_rejected": rejected,
+        "not_applicable": na,
         "extraction_window": day.isoformat(),
         "validation_results": checks,
         "error_message": error_message if status == "REJECTED" else "NONE",
@@ -379,39 +420,6 @@ def extraction_flow(target_day: date | None = None) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Monthly archive (log retention)
-# --------------------------------------------------------------------------- #
-def archive_previous_month(today: date | None = None) -> Path | None:
-    """Zip last month's logs + audit files, verify the zip, then remove the originals."""
-    import zipfile
-
-    today = today or date.today()
-    prev = (today.replace(day=1) - timedelta(days=1))
-    tag = f"{prev:%Y%m}"
-    members = [
-        *LOGS_DIR.glob(f"run_{tag}*"), *AUDIT_DIR.glob(f"run_{tag}*"),
-        *LOGS_DIR.glob(f"transform_{tag}*"), *AUDIT_DIR.glob(f"transform_{tag}*"),
-        *ROW_REJECTED_DIR.glob(f"transform_{tag}*"),
-        *LOGS_DIR.glob(f"load_{tag}*"), *AUDIT_DIR.glob(f"load_{tag}*"),
-        *LOGS_DIR.glob(f"pipeline_{tag}*"), *AUDIT_DIR.glob(f"pipeline_{tag}*"),
-    ]
-    if not members:
-        return None
-    archive_dir = BASE_DIR / "archive"
-    archive_dir.mkdir(exist_ok=True)
-    zip_path = archive_dir / f"extraction_{tag}.zip"
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        for m in members:
-            z.write(m, arcname=f"{m.parent.name}/{m.name}")
-    with zipfile.ZipFile(zip_path) as z:  # verify readable before deleting originals
-        if z.testzip() is not None:
-            raise RuntimeError(f"Archive verification failed: {zip_path}")
-    for m in members:
-        m.unlink()
-    return zip_path
-
-
-# --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
 if __name__ == "__main__":
@@ -420,16 +428,16 @@ if __name__ == "__main__":
                         help="serve on the 12:00 AM daily schedule (max 1 active run)")
     parser.add_argument("--date", type=date.fromisoformat,
                         help="extract a specific YYYY-MM-DD instead of yesterday (re-run/recovery)")
-    parser.add_argument("--archive", action="store_true", help="archive last month's logs/audits")
+    parser.add_argument("--archive", action="store_true", help="run housekeeping now (archive old logs/audits, apply retention)")
     args = parser.parse_args()
 
     if args.archive:
-        print(archive_previous_month() or "Nothing to archive")
+        from housekeeping import run_housekeeping   # archive + retention (Issue 6)
+        print(json.dumps(run_housekeeping(), indent=2))
     elif args.serve:
         extraction_flow.serve(
             name="blockflow-extract-daily",
-            cron="0 0 * * *",
-            timezone="Asia/Manila",
+            schedule=Cron("0 0 * * *", timezone="Asia/Manila"),
             limit=1,  # Max Active Runs: 1
         )
     else:
