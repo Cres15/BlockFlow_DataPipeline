@@ -1,0 +1,136 @@
+## 1. Load Source and Target Specification
+
+### 1.1 Load Input
+
+This stage receives the *approved transformation handover*. It does not read the CSV files, does not re-extract, and does not re-transform. It writes only what Transform handed over.
+
+| Item | Description |
+|---|---|
+| Input name | Approved transformation handover (Stage 2 output) |
+| Contents | (1) transformed DataFrames stocks, sales, expenses in the Stage 2 contract; (2) transformation metadata; (3) transformation status |
+| Format and location | pandas DataFrames passed in memory by Prefect inside the same @flow (pipeline_flow). Nothing is read from disk. |
+| Entry condition | Transformation status is APPROVED. A batch held for MANUAL REVIEW or REJECTED never reaches Load. |
+| Transformation run ID | run_id in the metadata, e.g. transform_20261108_181652 |
+| Extraction run ID | parent_run_id in the metadata, e.g. run_20261108_181651 |
+| Batch ID | BATCH_<YYYYMMDD of the batch window>, e.g. BATCH_20261108 |
+| Batch window | One calendar day, e.g. 2026-11-08 (Asia/Manila) |
+
+*Example.* Transformation run transform_20261128_220534 hands over 9 approved rows (3 stocks, 3 sales, 3 expenses) of BATCH_20261101. Load run load_20261128_220535 writes them to blockflow.db in one transaction.
+
+### 1.2 Target System
+
+| Item | Description |
+|---|---|
+| Name | blockflow.db at Pipeline/blockflow.db (location can be changed with the environment variable BLOCKFLOW_DB) |
+| Purpose | Operational database of the BlockFlow system (Magalin Hollow Blocks Trading). It stores the stock, sales, and expense records used by reports, dashboards, and analysis. |
+| Database management system | SQLite 3 |
+| Schema / database name | Single default schema (main) in the file blockflow.db |
+
+### 1.3 Load Method
+
+| Item | Description |
+|---|---|
+| Tool and technology | Python 3 with the standard sqlite3 module and pandas (Pipeline/load.py, version 1.0.0). It runs as one Prefect @task (load-tables) inside the daily @flow (Pipeline/run_pipeline.py). |
+| Batch frequency and schedule | No separate schedule. Load runs immediately after Transform, which runs after Extraction at *12:00 AM daily (Asia/Manila)*. It can also be run for any day with run_pipeline.py --date YYYY-MM-DD. |
+| How data is written | Prepared executemany statements inside *one transaction*. Rows are written by incremental upsert logic: UPSERT on the primary key when the handed-over data carries it, otherwise insert only if an identical row does not exist yet (see Section 3). It is not a bulk COPY; the daily volume is small. |
+
+### 1.4 Load Scope
+
+| Order | Table | Why this order |
+|---|---|---|
+| 1 | stocks | Parent of sales (sales.stock_id refers to it) |
+| 2 | sales | Child of stocks |
+| 3 | expenses | Independent of the other two |
+
+users is *not loaded*. It is reference data that is read by Transform (the orphan check) and is the parent of recorded_by in all three tables.
+
+| Item | Description |
+|---|---|
+| Expected records per batch | Tens to a few hundred rows a day. The stage was tested with one batch of 800 rows (250 stocks, 300 sales, 250 expenses), which loaded without error. |
+| Time window | The load must finish inside the *30-minute* task timeout. The 30-minute limit also applies to the whole daily flow, so a slow load can never run into the next day. In practice a batch takes well under 1 second. |
+
+### 1.5 Limitations and Assumptions
+
+| Item | Description |
+|---|---|
+| One writer | SQLite allows one writer at a time. The flow allows one active run (max_active_runs = 1) and the load takes the write lock at the start of the transaction. |
+| Locking | A load waits up to 30 seconds for a lock held by another program (for example a database viewer with an open edit) before it reports "database is locked". Viewers should be closed while the pipeline runs. |
+| Loading account | SQLite has no database users or roles. Access is controlled by the operating-system permissions of the Windows account that runs the pipeline. That account needs read and write access to blockflow.db and to the Pipeline/ folder. No password or key is used or stored. |
+| Storage | The database file and the logs/, audit/, and rejected/ folders share the disk of the standalone PC. There is no storage-space check before the load (see Section 4.2). |
+| Schema | Missing tables and indexes are created. An existing table is never altered or dropped. |
+
+*Requirement:* Load uses only the data handed over by Transform. It does not clean, convert, or re-derive any value.
+
+# 2. Target Tables and Column Specification
+
+### 2.1 Target Tables
+
+| Table | Type | Primary key | Foreign keys | Key constraints | Purpose |
+|---|---|---|---|---|---|
+| users | Reference (not loaded) | user_id | None | user_id auto-increment | Owner and Staff accounts. Parent of every recorded_by |
+| stocks | Fact (stock record) | stock_id | recorded_by → users.user_id | quantity > 0, unit_price > 0, all business columns NOT NULL | Stock levels and prices of concrete blocks |
+| sales | Fact (sales transaction) | sale_id | recorded_by → users.user_id, stock_id → stocks.stock_id | quantity > 0, unit_price > 0, total_amount >= 0, all business columns NOT NULL | Sales to customers and shops |
+| expenses | Fact (operating expense) | expense_id | recorded_by → users.user_id | amount > 0, all business columns NOT NULL | Daily operating expenses |
+
+Foreign keys are enforced (PRAGMA foreign_keys = ON on every connection).
+
+### 2.2 Columns
+
+**stocks**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| stock_id | INTEGER | Primary key, auto-increment | Row identity; parent key for sales. Assigned by SQLite |
+| size | VARCHAR | NOT NULL | Block size, e.g. CHB-6 |
+| quantity | INTEGER | NOT NULL, > 0 | Units in stock |
+| unit | VARCHAR | NOT NULL | Unit of measure, e.g. pcs |
+| unit_price | DECIMAL(12,2) | NOT NULL, > 0 | Price per unit |
+| updated_at | DATETIME | NOT NULL | When the stock was recorded. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it (audit trail) |
+
+**sales**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| sale_id | INTEGER | Primary key, auto-increment | Row identity. Assigned by SQLite |
+| customer_name | VARCHAR | NOT NULL | Customer |
+| phone_number | VARCHAR | NOT NULL | Contact of the customer |
+| shop_name | VARCHAR | NOT NULL | Shop the sale belongs to |
+| quantity | INTEGER | NOT NULL, > 0 | Units sold |
+| unit_price | DECIMAL(12,2) | NOT NULL, > 0 | Selling price per unit |
+| total_amount | DECIMAL(12,2) | NOT NULL, >= 0 | Derived by Transform as quantity x unit_price |
+| sale_date | DATETIME | NOT NULL | When the sale happened. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it |
+| stock_id | INTEGER | NOT NULL, FK to stocks | Which stock item was sold |
+
+**expenses**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| expense_id | INTEGER | Primary key, auto-increment | Row identity. Assigned by SQLite |
+| category | VARCHAR | NOT NULL | Expense category, e.g. fuel |
+| description | TEXT | NOT NULL | What was paid for |
+| amount | DECIMAL(12,2) | NOT NULL, > 0 | Amount paid |
+| expense_date | DATETIME | NOT NULL | When it was paid. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it |
+
+### 2.3 Indexes
+
+| Index | Table and column | Reason |
+|---|---|---|
+| idx_stocks_updated_at | stocks (updated_at) | Reports by day or month |
+| idx_stocks_recorded_by | stocks (recorded_by) | Foreign key lookup |
+| idx_sales_sale_date | sales (sale_date) | Daily and monthly sales reports |
+| idx_sales_stock_id | sales (stock_id) | Foreign key lookup and sales per stock item |
+| idx_sales_recorded_by | sales (recorded_by) | Foreign key lookup |
+| idx_expenses_date | expenses (expense_date) | Expense reports |
+| idx_expenses_recorded_by | expenses (recorded_by) | Foreign key lookup |
+
+### 2.4 Columns the Load Depends On
+
+| Item | Description |
+|---|---|
+| Business columns | Every column in 2.2 except the primary key. If Load finds one missing in the handover or in an older blockflow.db, the batch fails (Section 4). |
+| Match key | The primary key (stock_id, sale_id, expense_id) when the handed-over data carries it. Otherwise all business columns of the row (Section 3). |
+| Batch ID column | *None.* The target tables do not store a batch ID. A loaded row is traced to its batch through the date column (updated_at, sale_date, expense_date) and the load audit record (Section 6). |
+| History columns (SCD Type 2) | *None.* The tables hold the current state only; Section 3 explains why. |
