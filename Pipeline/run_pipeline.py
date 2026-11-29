@@ -73,7 +73,7 @@ def empty_domains(day: date) -> list[str]:
         try:
             if not path.is_file() or path.stat().st_size == 0 or count_raw_records(path) == 0:
                 out.append(d)
-        except OSError:
+        except Exception:
             pass                       # unreadable: let extraction report it as an error
     return out
 
