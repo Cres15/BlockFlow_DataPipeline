@@ -134,3 +134,51 @@ Foreign keys are enforced (PRAGMA foreign_keys = ON on every connection).
 | Match key | The primary key (stock_id, sale_id, expense_id) when the handed-over data carries it. Otherwise all business columns of the row (Section 3). |
 | Batch ID column | *None.* The target tables do not store a batch ID. A loaded row is traced to its batch through the date column (updated_at, sale_date, expense_date) and the load audit record (Section 6). |
 | History columns (SCD Type 2) | *None.* The tables hold the current state only; Section 3 explains why. |
+## 3. Load Strategy and Rules
+
+| Table | Load type | Write logic | Match key | On failure |
+|---|---|---|---|---|
+| stocks | Incremental | Insert only if an identical row is not already present (upsert on stock_id if the handover carries it) | All business columns, or stock_id | Roll back the whole batch, stop |
+| sales | Incremental | Insert only if an identical row is not already present (upsert on sale_id if the handover carries it) | All business columns, or sale_id | Roll back the whole batch, stop |
+| expenses | Incremental | Insert only if an identical row is not already present (upsert on expense_id if the handover carries it) | All business columns, or expense_id | Roll back the whole batch, stop |
+
+*Load type.* Incremental. Only the records of the batch window are written. No table is truncated or replaced.
+
+*Write logic.* Transform does not hand over database keys, so the normal path is insert if not already present: the row is inserted only when no existing row has the same values in every business column, and SQLite assigns the new primary key. If a handover ever carries its primary key, the row is upserted on it (insert new, update existing).
+
+*Changing data.* The tables record events (a sale, an expense, a stock entry), so the Owner corrects a wrong record in the source CSV and the corrected row is loaded as a new batch row. There is no SCD Type 1 overwrite and no SCD Type 2 history. Load never updates or deletes a row it did not insert in the same transaction.
+
+*Deleted or inactive records.* There is no soft-delete flag, and the load never deletes. Removing a record is a manual action by the Owner.
+
+*Late-arriving records.* A record for a closed day is entered into that day's CSV and the day is rerun with --date. Rows that already exist are not duplicated, and only the new rows are added.
+
+*Handover whose schema differs from the target.* The batch is rejected and nothing is written. A missing column in the handed-over DataFrame stops the load for that table (handed-over data has no column(s)). A missing column in blockflow.db stops it before the transaction starts (Table ... has no column(s)).
+
+*Load order and dependencies.* Parents first: stocks, then sales, then expenses. A sale whose stock_id or recorded_by does not exist is not loaded with an "Unknown" member. Transform removes such rows (rule C-08) and the database foreign keys reject any that remain, which rolls back the batch.
+
+*Transaction and rollback handling.* The whole batch is loaded in *one transaction*, opened with BEGIN IMMEDIATE, which takes the single write lock at the start. All three tables are written and verified before COMMIT. If anything fails, ROLLBACK removes everything written so far, so no partial data remains, and a retry starts from a clean state.
+
+*Rerun and idempotency.* Running the same batch twice never creates duplicates or inflates totals: rows that already exist are skipped (already_present in the log), and the run reports inserted 0. After a failure, the Owner fixes the cause and reruns the day with run_pipeline.py --date YYYY-MM-DD. A load that fails leaves the database as it was before.
+
+## 4. Pre-Load Validation Checks
+
+Pre-load checks run before any row is written. Any critical failure stops the load.
+
+### 4.1 Checks Performed
+
+| Check name | Target | Purpose | Validation criteria | Severity |
+|---|---|---|---|---|
+| Handover status | Transformation metadata | Load approved data only | status = APPROVED | Critical |
+| Handover completeness | Handover package | Make sure everything needed is present | The stocks, sales, and expenses DataFrames exist and are not empty; the metadata exists | Critical |
+| Target connection and write permission | blockflow.db | Ensure the load can start | The connection succeeds, and the write lock is obtained (BEGIN IMMEDIATE) within 30 seconds | Critical |
+| Schema match | stocks, sales, expenses | Prevent column errors | The tables and indexes exist (created if missing) and every business column exists in each table; every column exists in the handed-over DataFrame | Critical |
+
+Column types and constraints are enforced by SQLite when the row is written (Section 5), not compared beforehand.
+
+### 4.2 Considerations Not Implemented as Separate Checks
+
+| Consideration | How it is handled instead |
+|---|---|
+| Input record counts match the handover metadata | Transform reconciles its counts before handover (checks V-02 and V-09). Load reports the number of rows it received per table and reconciles them after writing (Section 5). |
+| Duplicate batch check against a load log | There is no load_log table. The same batch cannot create duplicates because the write logic is idempotent (Section 3). A rerun is reported as inserted 0. |
+| Sufficient storage space | Not checked. The daily volume is small. A full disk causes a write error, which rolls the batch back and fails the run with the error message (Section 9). |
