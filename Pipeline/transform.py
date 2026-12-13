@@ -44,6 +44,7 @@ from prefect.cache_policies import NO_CACHE  # noqa: E402
 
 from extract import (  # noqa: E402
     AUDIT_DIR,
+    stage_dir,
     BASE_DIR,
     FAIL,
     LOG_FORMAT,
@@ -660,9 +661,9 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
     na = list(metadata_in.get("not_applicable") or [])   # domains with no data that day
     batch_id = f"BATCH_{str(window).replace('-', '')}" if window else "BATCH_UNKNOWN"
 
-    for directory in (LOGS_DIR, AUDIT_DIR):
+    for directory in (stage_dir(LOGS_DIR, run_id), stage_dir(AUDIT_DIR, run_id)):
         directory.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(LOGS_DIR / f"{run_id}.log", encoding="utf-8")
+    handler = logging.FileHandler(stage_dir(LOGS_DIR, run_id) / f"{run_id}.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
     log.setLevel(LOG_LEVEL)
     log.addHandler(handler)
@@ -775,7 +776,7 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
         "validation_summary": summary,
         "error_message": error_message if status == "REJECTED" else "NONE",
     }
-    (AUDIT_DIR / f"{run_id}.json").write_text(
+    (stage_dir(AUDIT_DIR, run_id) / f"{run_id}.json").write_text(
         json.dumps(audit, indent=2, default=str), encoding="utf-8")
     log.info("Run %s finished: %s in %.1fs", run_id, status, elapsed)
     log.removeHandler(handler)
@@ -794,7 +795,7 @@ def run_transform(extraction: dict, approved_after_review: bool = False,
 # Approve an extraction that was held for MANUAL REVIEW
 # --------------------------------------------------------------------------- #
 def load_staged(extraction_run_id: str) -> dict:
-    audit_path = AUDIT_DIR / f"{extraction_run_id}.json"
+    audit_path = stage_dir(AUDIT_DIR, extraction_run_id) / f"{extraction_run_id}.json"
     if not audit_path.is_file():
         raise FileNotFoundError(f"No audit summary found: {audit_path}")
     metadata = json.loads(audit_path.read_text(encoding="utf-8"))
@@ -849,4 +850,4 @@ if __name__ == "__main__":
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"Cannot approve {args.staged}: {exc}")
     print(f"Pipeline: {outcome['pipeline']}  |  Transformation: {outcome['status']}  |  Load: {outcome.get('load')}")
-    print(f"Audit record: audit/{outcome['pipeline_run_id']}.json")
+    print(f"Audit record: audit/pipeline_run/{outcome['pipeline_run_id']}.json")

@@ -38,7 +38,7 @@ import traceback
 from collections import Counter
 from datetime import date, datetime, timedelta
 
-from extract import AUDIT_DIR, LOG_LEVEL, LOGS_DIR  # first: sets up Prefect log capture
+from extract import AUDIT_DIR, LOG_LEVEL, LOGS_DIR, stage_dir  # first: sets up Prefect log capture
 from load import DB_PATH
 
 AUDIT_VERSION = "1.0.0"
@@ -235,9 +235,9 @@ class PipelineAudit:
         self.finished = False
         self.summary: dict | None = None
 
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-        self.log_path = LOGS_DIR / f"{self.run_id}.jsonl"
+        stage_dir(LOGS_DIR, self.run_id).mkdir(parents=True, exist_ok=True)
+        stage_dir(AUDIT_DIR, self.run_id).mkdir(parents=True, exist_ok=True)
+        self.log_path = stage_dir(LOGS_DIR, self.run_id) / f"{self.run_id}.jsonl"
         self._handler = logging.FileHandler(self.log_path, encoding="utf-8")
         self._handler.setLevel(logging.DEBUG)
         self._handler.setFormatter(JsonLinesFormatter())
@@ -359,7 +359,7 @@ class PipelineAudit:
         log.log(logging.INFO if status == SUCCESS else logging.WARNING if status == PARTIAL else logging.ERROR,
                 "Pipeline run %s finished: %s (%s) in %.1fs | audit storage: sqlite %s",
                 self.run_id, status, detail, duration, summary["audit_storage"]["sqlite"])
-        (AUDIT_DIR / f"{self.run_id}.json").write_text(
+        (stage_dir(AUDIT_DIR, self.run_id) / f"{self.run_id}.json").write_text(
             json.dumps(summary, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
         logging.getLogger("blockflow").removeHandler(self._handler)
         self._handler.close()

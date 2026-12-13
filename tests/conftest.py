@@ -84,20 +84,21 @@ class Env:
 
     def audit(self, prefix: str) -> dict:
         import json
-        files = sorted((self.root / "audit").glob(f"{prefix}_*.json"))
+        files = sorted(extract.stage_dir(self.root / "audit", prefix).glob(f"{prefix}_*.json"))
         assert files, f"no {prefix} audit file written"
         return json.loads(files[-1].read_text(encoding="utf-8"))
 
 
 @pytest.fixture
 def env(tmp_path, monkeypatch) -> Env:
-    for sub in ("entry", "entry/rejected", "staging", "rejected", "logs", "audit"):
+    for sub in ("entry", "quarantine/files", "staging", "quarantine/rows",
+                *(f"{b}/{s}" for b in ("logs", "audit") for s in extract.STAGE_FOLDERS.values())):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     paths = {"BASE_DIR": tmp_path, "ENTRY_DIR": tmp_path / "entry",
-             "REJECTED_DIR": tmp_path / "entry" / "rejected", "STAGING_DIR": tmp_path / "staging",
-             "ROW_REJECTED_DIR": tmp_path / "rejected", "LOGS_DIR": tmp_path / "logs",
+             "REJECTED_DIR": tmp_path / "quarantine" / "files", "STAGING_DIR": tmp_path / "staging",
+             "ROW_REJECTED_DIR": tmp_path / "quarantine" / "rows", "LOGS_DIR": tmp_path / "logs",
              "AUDIT_DIR": tmp_path / "audit", "DB_PATH": tmp_path / "blockflow.db"}
-    for module in (extract, transform, load, pipeline_audit, housekeeping):
+    for module in (extract, transform, load, pipeline_audit, housekeeping, run_pipeline):
         for name, value in paths.items():
             if hasattr(module, name):
                 monkeypatch.setattr(module, name, value)

@@ -317,6 +317,6 @@ if __name__ == "__main__":
         print(f"Pipeline: {outcome['pipeline']}  |  Extraction: {outcome['extraction']}  |  "
               f"Transform: {outcome['transform']}  |  Load: {outcome['load']}")
         if outcome["pipeline"] != "N/A":
-            print(f"Audit record: audit/{outcome['pipeline_run_id']}.json")
+            print(f"Audit record: audit/pipeline_run/{outcome['pipeline_run_id']}.json")
         if outcome["pipeline"] == FAILURE:
             raise SystemExit(1)   # a scheduler or script can tell the run failed

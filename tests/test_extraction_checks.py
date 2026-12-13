@@ -45,7 +45,7 @@ def test_file_accessibility_empty_file_is_quarantined(env):
     result = env.extract()
     assert result["status"] == "REJECTED"
     assert statuses(result)[("File Accessibility", "sales")] == "FAIL"
-    assert (env.root / "entry" / "rejected" / f"sales_{DAY}.csv").exists()
+    assert (env.root / "quarantine" / "files" / f"sales_{DAY}.csv").exists()
     assert not (env.root / "entry" / f"sales_{DAY}.csv").exists()   # not reprocessed next run
 
 
@@ -58,7 +58,7 @@ def test_columns_exist_schema_drift(env):
     result = env.extract()
     assert result["status"] == "REJECTED"
     assert statuses(result)[("Columns Exist", "sales")] == "FAIL"
-    assert (env.root / "entry" / "rejected" / f"sales_{DAY}.csv").exists()
+    assert (env.root / "quarantine" / "files" / f"sales_{DAY}.csv").exists()
 
 
 def test_present_identifiers_null_foreign_keys(env):
@@ -120,7 +120,7 @@ def test_no_records_for_the_day_holds_the_batch(env):
 
 def test_unusually_low_volume_holds_the_batch(env):
     history = {"status": "APPROVED", "records_extracted": {"stocks": 100, "sales": 100, "expenses": 100}}
-    (env.root / "audit" / "run_20261001_000000.json").write_text(json.dumps(history), encoding="utf-8")
+    (env.root / "audit" / "extraction" / "run_20261001_000000.json").write_text(json.dumps(history), encoding="utf-8")
     env.write_clean()
     result = env.extract()
     assert result["status"] == "MANUAL REVIEW"

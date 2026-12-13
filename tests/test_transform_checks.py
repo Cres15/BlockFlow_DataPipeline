@@ -88,7 +88,7 @@ def test_v09_output_completeness(env):
         r[1] = 0                                           # every stock row has quantity 0
     result = _transform(env, **rows)
     assert result["status"] == "REJECTED" and "V-09" in _failed(result)
-    assert len(list((env.root / "rejected").glob("*_stocks_rejected.csv"))) == 1
+    assert len(list((env.root / "quarantine" / "rows").glob("*_stocks_rejected.csv"))) == 1
 
 
 def test_v10_rejection_rate_holds_the_batch_then_owner_accepts(env):
@@ -126,7 +126,7 @@ def test_rejected_rows_are_logged_without_personal_data(env):
     env.write_clean(sales=sales)
     held = env.transform()
     assert held["status"] == "MANUAL REVIEW"               # 4 of 7 rejected
-    path = next((env.root / "rejected").glob("transform_*_sales_rejected.csv"))
+    path = next((env.root / "quarantine" / "rows").glob("transform_*_sales_rejected.csv"))
     log = pd.read_csv(path, dtype=str, keep_default_na=False)
     run_id = held["metadata"]["run_id"]
 

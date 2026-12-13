@@ -46,6 +46,7 @@ from prefect.cache_policies import NO_CACHE  # noqa: E402
 
 from extract import (  # noqa: E402
     AUDIT_DIR,
+    stage_dir,
     BASE_DIR,
     LOG_FORMAT,
     LOG_LEVEL,
@@ -322,9 +323,9 @@ def run_load(transformed: dict) -> dict:
     run_id = f"load_{started:%Y%m%d_%H%M%S}"
     meta = transformed.get("metadata") if isinstance(transformed.get("metadata"), dict) else {}
 
-    for directory in (LOGS_DIR, AUDIT_DIR):
+    for directory in (stage_dir(LOGS_DIR, run_id), stage_dir(AUDIT_DIR, run_id)):
         directory.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(LOGS_DIR / f"{run_id}.log", encoding="utf-8")
+    handler = logging.FileHandler(stage_dir(LOGS_DIR, run_id) / f"{run_id}.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
     log.setLevel(LOG_LEVEL)
     log.addHandler(handler)
@@ -378,7 +379,7 @@ def run_load(transformed: dict) -> dict:
         "error_message": error_message,
         "error_traceback": error_traceback,
     }
-    (AUDIT_DIR / f"{run_id}.json").write_text(json.dumps(audit, indent=2, default=str),
+    (stage_dir(AUDIT_DIR, run_id) / f"{run_id}.json").write_text(json.dumps(audit, indent=2, default=str),
                                               encoding="utf-8")
     log.info("Run %s finished: %s in %.1fs", run_id, status, elapsed)
     log.removeHandler(handler)

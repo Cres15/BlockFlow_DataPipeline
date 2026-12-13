@@ -47,6 +47,7 @@ from prefect import flow  # noqa: E402
 
 from extract import (  # noqa: E402
     AUDIT_DIR,
+    stage_dir,
     BASE_DIR,
     LOG_FORMAT,
     LOG_LEVEL,
@@ -152,7 +153,7 @@ def _audit_records() -> dict[str, dict]:
     """stem -> audit JSON, from the active audit folder and from audit archives."""
     records: dict[str, dict] = {}
     if AUDIT_DIR.is_dir():
-        for path in AUDIT_DIR.iterdir():
+        for path in AUDIT_DIR.rglob("*.json"):
             m = AUDIT_RE.match(path.name)
             if not m:
                 continue
@@ -238,7 +239,7 @@ def archive_old_files(today: date, protected: dict[str, str], events: list[dict]
     for kind, (folder, pattern) in source_dirs().items():
         if not folder.is_dir():
             continue
-        for path in sorted(folder.iterdir()):
+        for path in sorted(folder.rglob("*")):
             m = pattern.match(path.name)
             if not m or month_index(m["day"]) >= current:
                 continue                                      # current month stays where it is
@@ -336,9 +337,9 @@ def run_housekeeping(today: date | None = None, dry_run: bool = False) -> dict:
     today = today or date.today()
     started = datetime.now()
     run_id = f"housekeeping_{started:%Y%m%d_%H%M%S}"
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    AUDIT_DIR.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(LOGS_DIR / f"{run_id}.log", encoding="utf-8")
+    stage_dir(LOGS_DIR, run_id).mkdir(parents=True, exist_ok=True)
+    stage_dir(AUDIT_DIR, run_id).mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(stage_dir(LOGS_DIR, run_id) / f"{run_id}.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
     log.setLevel(LOG_LEVEL)
     log.addHandler(handler)
@@ -371,7 +372,7 @@ def run_housekeeping(today: date | None = None, dry_run: bool = False) -> dict:
     }
     if not dry_run:
         write_master_audit(events, run_id)
-        (AUDIT_DIR / f"{run_id}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (stage_dir(AUDIT_DIR, run_id) / f"{run_id}.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     log.info("Run %s finished: %s | archives %d | expired archives deleted %d",
              run_id, status, len(archive["archived"]), len(retention["deleted"]))
     log.removeHandler(handler)

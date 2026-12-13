@@ -35,7 +35,7 @@ def test_bad_rows_inside_the_threshold_are_quarantined_not_loaded(env):
     assert out["pipeline"] == "PARTIAL SUCCESS" and out["load"] == "LOADED"
     assert env.count("sales") == 19
     assert env.sql("SELECT COUNT(*) FROM sales WHERE quantity <= 0")[0][0] == 0
-    assert len(pd.read_csv(next((env.root / "rejected").glob("*_sales_rejected.csv")))) == 1
+    assert len(pd.read_csv(next((env.root / "quarantine" / "rows").glob("*_sales_rejected.csv")))) == 1
 
     audit = env.audit("pipeline")                       # nothing was lost silently
     assert audit["totals"]["records_rejected"] == 1
@@ -68,7 +68,7 @@ def test_corrupted_source_never_reaches_the_database(env):
     assert out["pipeline"] == "FAILURE" and out["extraction"] == "REJECTED"
     assert out["transform"] is None and out["load"] is None
     assert (env.count("sales"), env.count("expenses")) == (0, 0)
-    assert (env.root / "entry" / "rejected" / f"sales_{DAY}.csv").exists()   # quarantined
+    assert (env.root / "quarantine" / "files" / f"sales_{DAY}.csv").exists()   # quarantined
 
 
 def test_schema_drift_never_reaches_the_database(env):

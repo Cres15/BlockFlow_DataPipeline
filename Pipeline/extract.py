@@ -34,11 +34,20 @@ from prefect.schedules import Cron  # noqa: E402
 # --------------------------------------------------------------------------- #
 BASE_DIR = Path(__file__).resolve().parent
 ENTRY_DIR = BASE_DIR / "entry"          # raw daily CSV batch files land here
-REJECTED_DIR = ENTRY_DIR / "rejected"   # quarantined files
+REJECTED_DIR = BASE_DIR / "quarantine" / "files"  # quarantined files
 STAGING_DIR = BASE_DIR / "staging"      # MANUAL REVIEW holding area
-ROW_REJECTED_DIR = BASE_DIR / "rejected"  # rows removed by the Transform stage
+ROW_REJECTED_DIR = BASE_DIR / "quarantine" / "rows"  # rows removed by the Transform stage
 LOGS_DIR = BASE_DIR / "logs"            # one plain-text log per run
 AUDIT_DIR = BASE_DIR / "audit"          # one JSON summary per run
+
+# Each stage has its own sub-folder inside logs/ and audit/
+STAGE_FOLDERS = {"run": "extraction", "transform": "transformation", "load": "load",
+                 "pipeline": "pipeline_run", "housekeeping": "housekeeping"}
+
+
+def stage_dir(base: Path, run_id: str) -> Path:
+    """Folder for one run's file, chosen by the run ID prefix (run_, transform_, load_, ...)."""
+    return base / STAGE_FOLDERS[run_id.split("_")[0]]
 
 TIMEOUT_SECONDS = 30 * 60               # 30-minute execution timeout
 MAX_RETRIES = 3
@@ -127,7 +136,7 @@ def count_raw_records(path: Path) -> int:
 def recent_average_rows(domain: str) -> float | None:
     """Average extracted rows for this domain over recent APPROVED runs."""
     counts = []
-    for audit_file in sorted(AUDIT_DIR.glob("run_*.json"), reverse=True):
+    for audit_file in sorted(stage_dir(AUDIT_DIR, "run").glob("run_*.json"), reverse=True):
         try:
             audit = json.loads(audit_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -274,9 +283,9 @@ def extraction_flow(target_day: date | None = None) -> dict:
     day = target_day or (date.today() - timedelta(days=1))  # previous calendar day
     run_id = f"run_{started:%Y%m%d_%H%M%S}"
 
-    for d in (LOGS_DIR, AUDIT_DIR):
+    for d in (stage_dir(LOGS_DIR, run_id), stage_dir(AUDIT_DIR, run_id)):
         d.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(LOGS_DIR / f"{run_id}.log", encoding="utf-8")
+    handler = logging.FileHandler(stage_dir(LOGS_DIR, run_id) / f"{run_id}.log", encoding="utf-8")
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
     log.setLevel(LOG_LEVEL)
     log.addHandler(handler)
@@ -404,7 +413,7 @@ def extraction_flow(target_day: date | None = None) -> dict:
         "error_message": error_message if status == "REJECTED" else "NONE",
         "extraction_duration_seconds": round(elapsed, 1),
     }
-    (AUDIT_DIR / f"{run_id}.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
+    (stage_dir(AUDIT_DIR, run_id) / f"{run_id}.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
     log.info("Run %s finished: %s in %.1fs", run_id, status, elapsed)
     log.removeHandler(handler)
     handler.close()
