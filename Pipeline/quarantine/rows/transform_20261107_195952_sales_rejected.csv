@@ -1,0 +1,4 @@
+customer_name,phone_number,shop_name,quantity,unit_price,sale_date,recorded_by,stock_id,batch_id,rule_id,rejection_reason
+Juan Dela Cruz,*******4567,JDC Hardware,100,12.50,2026-10-20 09:30:00,2,1,BATCH_20261020,C-08,orphan recorded_by 2
+Maria Santos,*******4567,Santos Builders,100,16.00,2026-10-20 10:15:00,2,2,BATCH_20261020,C-08; C-08,orphan recorded_by 2; orphan stock_id 2
+Pedro Reyes,*******4567,Reyes Construction,30,22.00,2026-10-20 13:45:00,2,3,BATCH_20261020,C-08; C-08,orphan recorded_by 2; orphan stock_id 3

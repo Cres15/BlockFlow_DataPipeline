@@ -18,3 +18,4 @@ __pycache__/
 Pipeline/staging/
 Pipeline/archive/
 Pipeline/rejected/
+Pipeline/quarantine/files/
