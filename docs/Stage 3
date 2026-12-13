@@ -1,0 +1,335 @@
+## 1. Load Source and Target Specification
+
+### 1.1 Load Input
+
+This stage receives the *approved transformation handover*. It does not read the CSV files, does not re-extract, and does not re-transform. It writes only what Transform handed over.
+
+| Item | Description |
+|---|---|
+| Input name | Approved transformation handover (Stage 2 output) |
+| Contents | (1) transformed DataFrames stocks, sales, expenses in the Stage 2 contract; (2) transformation metadata; (3) transformation status |
+| Format and location | pandas DataFrames passed in memory by Prefect inside the same @flow (pipeline_flow). Nothing is read from disk. |
+| Entry condition | Transformation status is APPROVED. A batch held for MANUAL REVIEW or REJECTED never reaches Load. |
+| Transformation run ID | run_id in the metadata, e.g. transform_20261108_181652 |
+| Extraction run ID | parent_run_id in the metadata, e.g. run_20261108_181651 |
+| Batch ID | BATCH_<YYYYMMDD of the batch window>, e.g. BATCH_20261108 |
+| Batch window | One calendar day, e.g. 2026-11-08 (Asia/Manila) |
+
+*Example.* Transformation run transform_20261128_220534 hands over 9 approved rows (3 stocks, 3 sales, 3 expenses) of BATCH_20261101. Load run load_20261128_220535 writes them to blockflow.db in one transaction.
+
+### 1.2 Target System
+
+| Item | Description |
+|---|---|
+| Name | blockflow.db at Pipeline/blockflow.db (location can be changed with the environment variable BLOCKFLOW_DB) |
+| Purpose | Operational database of the BlockFlow system (Magalin Hollow Blocks Trading). It stores the stock, sales, and expense records used by reports, dashboards, and analysis. |
+| Database management system | SQLite 3 |
+| Schema / database name | Single default schema (main) in the file blockflow.db |
+
+### 1.3 Load Method
+
+| Item | Description |
+|---|---|
+| Tool and technology | Python 3 with the standard sqlite3 module and pandas (Pipeline/load.py, version 1.0.0). It runs as one Prefect @task (load-tables) inside the daily @flow (Pipeline/run_pipeline.py). |
+| Batch frequency and schedule | No separate schedule. Load runs immediately after Transform, which runs after Extraction at *12:00 AM daily (Asia/Manila)*. It can also be run for any day with run_pipeline.py --date YYYY-MM-DD. |
+| How data is written | Prepared executemany statements inside *one transaction*. Rows are written by incremental upsert logic: UPSERT on the primary key when the handed-over data carries it, otherwise insert only if an identical row does not exist yet (see Section 3). It is not a bulk COPY; the daily volume is small. |
+
+### 1.4 Load Scope
+
+| Order | Table | Why this order |
+|---|---|---|
+| 1 | stocks | Parent of sales (sales.stock_id refers to it) |
+| 2 | sales | Child of stocks |
+| 3 | expenses | Independent of the other two |
+
+users is *not loaded*. It is reference data that is read by Transform (the orphan check) and is the parent of recorded_by in all three tables.
+
+| Item | Description |
+|---|---|
+| Expected records per batch | Tens to a few hundred rows a day. The stage was tested with one batch of 800 rows (250 stocks, 300 sales, 250 expenses), which loaded without error. |
+| Time window | The load must finish inside the *30-minute* task timeout. The 30-minute limit also applies to the whole daily flow, so a slow load can never run into the next day. In practice a batch takes well under 1 second. |
+
+### 1.5 Limitations and Assumptions
+
+| Item | Description |
+|---|---|
+| One writer | SQLite allows one writer at a time. The flow allows one active run (max_active_runs = 1) and the load takes the write lock at the start of the transaction. |
+| Locking | A load waits up to 30 seconds for a lock held by another program (for example a database viewer with an open edit) before it reports "database is locked". Viewers should be closed while the pipeline runs. |
+| Loading account | SQLite has no database users or roles. Access is controlled by the operating-system permissions of the Windows account that runs the pipeline. That account needs read and write access to blockflow.db and to the Pipeline/ folder. No password or key is used or stored. |
+| Storage | The database file and the logs/, audit/, and rejected/ folders share the disk of the standalone PC. There is no storage-space check before the load (see Section 4.2). |
+| Schema | Missing tables and indexes are created. An existing table is never altered or dropped. |
+
+*Requirement:* Load uses only the data handed over by Transform. It does not clean, convert, or re-derive any value.
+
+# 2. Target Tables and Column Specification
+
+### 2.1 Target Tables
+
+| Table | Type | Primary key | Foreign keys | Key constraints | Purpose |
+|---|---|---|---|---|---|
+| users | Reference (not loaded) | user_id | None | user_id auto-increment | Owner and Staff accounts. Parent of every recorded_by |
+| stocks | Fact (stock record) | stock_id | recorded_by → users.user_id | quantity > 0, unit_price > 0, all business columns NOT NULL | Stock levels and prices of concrete blocks |
+| sales | Fact (sales transaction) | sale_id | recorded_by → users.user_id, stock_id → stocks.stock_id | quantity > 0, unit_price > 0, total_amount >= 0, all business columns NOT NULL | Sales to customers and shops |
+| expenses | Fact (operating expense) | expense_id | recorded_by → users.user_id | amount > 0, all business columns NOT NULL | Daily operating expenses |
+
+Foreign keys are enforced (PRAGMA foreign_keys = ON on every connection).
+
+### 2.2 Columns
+
+**stocks**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| stock_id | INTEGER | Primary key, auto-increment | Row identity; parent key for sales. Assigned by SQLite |
+| size | VARCHAR | NOT NULL | Block size, e.g. CHB-6 |
+| quantity | INTEGER | NOT NULL, > 0 | Units in stock |
+| unit | VARCHAR | NOT NULL | Unit of measure, e.g. pcs |
+| unit_price | DECIMAL(12,2) | NOT NULL, > 0 | Price per unit |
+| updated_at | DATETIME | NOT NULL | When the stock was recorded. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it (audit trail) |
+
+**sales**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| sale_id | INTEGER | Primary key, auto-increment | Row identity. Assigned by SQLite |
+| customer_name | VARCHAR | NOT NULL | Customer |
+| phone_number | VARCHAR | NOT NULL | Contact of the customer |
+| shop_name | VARCHAR | NOT NULL | Shop the sale belongs to |
+| quantity | INTEGER | NOT NULL, > 0 | Units sold |
+| unit_price | DECIMAL(12,2) | NOT NULL, > 0 | Selling price per unit |
+| total_amount | DECIMAL(12,2) | NOT NULL, >= 0 | Derived by Transform as quantity x unit_price |
+| sale_date | DATETIME | NOT NULL | When the sale happened. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it |
+| stock_id | INTEGER | NOT NULL, FK to stocks | Which stock item was sold |
+
+**expenses**
+
+| Column | Type | Constraint | Reason for inclusion |
+|---|---|---|---|
+| expense_id | INTEGER | Primary key, auto-increment | Row identity. Assigned by SQLite |
+| category | VARCHAR | NOT NULL | Expense category, e.g. fuel |
+| description | TEXT | NOT NULL | What was paid for |
+| amount | DECIMAL(12,2) | NOT NULL, > 0 | Amount paid |
+| expense_date | DATETIME | NOT NULL | When it was paid. It places the row in a batch window |
+| recorded_by | INTEGER | NOT NULL, FK to users | Who recorded it |
+
+### 2.3 Indexes
+
+| Index | Table and column | Reason |
+|---|---|---|
+| idx_stocks_updated_at | stocks (updated_at) | Reports by day or month |
+| idx_stocks_recorded_by | stocks (recorded_by) | Foreign key lookup |
+| idx_sales_sale_date | sales (sale_date) | Daily and monthly sales reports |
+| idx_sales_stock_id | sales (stock_id) | Foreign key lookup and sales per stock item |
+| idx_sales_recorded_by | sales (recorded_by) | Foreign key lookup |
+| idx_expenses_date | expenses (expense_date) | Expense reports |
+| idx_expenses_recorded_by | expenses (recorded_by) | Foreign key lookup |
+
+### 2.4 Columns the Load Depends On
+
+| Item | Description |
+|---|---|
+| Business columns | Every column in 2.2 except the primary key. If Load finds one missing in the handover or in an older blockflow.db, the batch fails (Section 4). |
+| Match key | The primary key (stock_id, sale_id, expense_id) when the handed-over data carries it. Otherwise all business columns of the row (Section 3). |
+| Batch ID column | *None.* The target tables do not store a batch ID. A loaded row is traced to its batch through the date column (updated_at, sale_date, expense_date) and the load audit record (Section 6). |
+| History columns (SCD Type 2) | *None.* The tables hold the current state only; Section 3 explains why. |
+
+## 3. Load Strategy and Rules
+
+| Table | Load type | Write logic | Match key | On failure |
+|---|---|---|---|---|
+| stocks | Incremental | Insert only if an identical row is not already present (upsert on stock_id if the handover carries it) | All business columns, or stock_id | Roll back the whole batch, stop |
+| sales | Incremental | Insert only if an identical row is not already present (upsert on sale_id if the handover carries it) | All business columns, or sale_id | Roll back the whole batch, stop |
+| expenses | Incremental | Insert only if an identical row is not already present (upsert on expense_id if the handover carries it) | All business columns, or expense_id | Roll back the whole batch, stop |
+
+*Load type.* Incremental. Only the records of the batch window are written. No table is truncated or replaced.
+
+*Write logic.* Transform does not hand over database keys, so the normal path is insert if not already present: the row is inserted only when no existing row has the same values in every business column, and SQLite assigns the new primary key. If a handover ever carries its primary key, the row is upserted on it (insert new, update existing).
+
+*Changing data.* The tables record events (a sale, an expense, a stock entry), so the Owner corrects a wrong record in the source CSV and the corrected row is loaded as a new batch row. There is no SCD Type 1 overwrite and no SCD Type 2 history. Load never updates or deletes a row it did not insert in the same transaction.
+
+*Deleted or inactive records.* There is no soft-delete flag, and the load never deletes. Removing a record is a manual action by the Owner.
+
+*Late-arriving records.* A record for a closed day is entered into that day's CSV and the day is rerun with --date. Rows that already exist are not duplicated, and only the new rows are added.
+
+*Handover whose schema differs from the target.* The batch is rejected and nothing is written. A missing column in the handed-over DataFrame stops the load for that table (handed-over data has no column(s)). A missing column in blockflow.db stops it before the transaction starts (Table ... has no column(s)).
+
+*Load order and dependencies.* Parents first: stocks, then sales, then expenses. A sale whose stock_id or recorded_by does not exist is not loaded with an "Unknown" member. Transform removes such rows (rule C-08) and the database foreign keys reject any that remain, which rolls back the batch.
+
+*Transaction and rollback handling.* The whole batch is loaded in *one transaction*, opened with BEGIN IMMEDIATE, which takes the single write lock at the start. All three tables are written and verified before COMMIT. If anything fails, ROLLBACK removes everything written so far, so no partial data remains, and a retry starts from a clean state.
+
+*Rerun and idempotency.* Running the same batch twice never creates duplicates or inflates totals: rows that already exist are skipped (already_present in the log), and the run reports inserted 0. After a failure, the Owner fixes the cause and reruns the day with run_pipeline.py --date YYYY-MM-DD. A load that fails leaves the database as it was before.
+
+## 4. Pre-Load Validation Checks
+
+Pre-load checks run before any row is written. Any critical failure stops the load.
+
+### 4.1 Checks Performed
+
+| Check name | Target | Purpose | Validation criteria | Severity |
+|---|---|---|---|---|
+| Handover status | Transformation metadata | Load approved data only | status = APPROVED | Critical |
+| Handover completeness | Handover package | Make sure everything needed is present | The stocks, sales, and expenses DataFrames exist and are not empty; the metadata exists | Critical |
+| Target connection and write permission | blockflow.db | Ensure the load can start | The connection succeeds, and the write lock is obtained (BEGIN IMMEDIATE) within 30 seconds | Critical |
+| Schema match | stocks, sales, expenses | Prevent column errors | The tables and indexes exist (created if missing) and every business column exists in each table; every column exists in the handed-over DataFrame | Critical |
+
+Column types and constraints are enforced by SQLite when the row is written (Section 5), not compared beforehand.
+
+### 4.2 Considerations Not Implemented as Separate Checks
+
+| Consideration | How it is handled instead |
+|---|---|
+| Input record counts match the handover metadata | Transform reconciles its counts before handover (checks V-02 and V-09). Load reports the number of rows it received per table and reconciles them after writing (Section 5). |
+| Duplicate batch check against a load log | There is no load_log table. The same batch cannot create duplicates because the write logic is idempotent (Section 3). A rerun is reported as inserted 0. |
+| Sufficient storage space | Not checked. The daily volume is small. A full disk causes a write error, which rolls the batch back and fails the run with the error message (Section 9). |
+
+--
+
+## 5. Post-Load Validation and Reconciliation
+
+Verification runs **inside the transaction, before COMMIT**, so a problem rolls the batch back. The last check runs after the commit, on a new connection.
+
+| Check name | Target | Purpose | Validation criteria | Severity |
+|---|---|---|---|---|
+| Record reconciliation | Each table | Detect lost or extra records | `received = inserted + already_present`, and `rows after - rows before = inserted`. The load rejects nothing by itself: any failure rolls back the whole batch, so records rejected at load is always 0 | Critical |
+| Row presence | Each table | Confirm every handed-over row is in the target | Every handed-over row is found in the table after the write (by primary key, or by all business columns) | Critical |
+| Key uniqueness and required values | Each table | Prevent duplicate keys and missing values | Enforced by SQLite on every write: primary key, `NOT NULL`, and `CHECK` constraints. A violation raises an error and rolls back the batch | Critical |
+| Referential integrity | `sales.stock_id`, `recorded_by` of every table | Prevent orphan rows | `PRAGMA foreign_key_check` returns 0 violations | Critical |
+| Post-commit row count | Each table | Confirm the committed data is what was verified | A new connection counts the same rows as the verified `rows_after` | Critical |
+| Load errors and interruptions | Whole batch | Catch any error | No exception. Any error is recorded as `error_message` and the batch is FAILED | Critical |
+
+**Aggregate reconciliation** (sum of `total_amount` and `amount`) is not repeated in Load. Transform reconciles the totals before handover (check V-08). Load reconciles row counts only.
+
+**Scope limitation.** Load does not clean or change data. A problem found here is reported and handled by the rules of Section 8.
+
+---
+
+## 6. Load Metadata and Log Specification
+
+Each run writes one audit summary (`audit/load_<timestamp>.json`) and one plain-text log (`logs/load_<timestamp>.log`). Table-level fields repeat for each table under `tables`.
+
+| Field | Purpose | Example |
+|---|---|---|
+| `run_id` | Unique ID of this load run | `load_20261128_220535` |
+| `transform_run_id` | Transformation run the data came from | `transform_20261128_220534` |
+| `extraction_run_id` | Extraction run the data came from | `run_20261128_220533` |
+| `batch_id` | Batch being loaded | `BATCH_20261101` |
+| `batch_window` | Date covered by the batch | `2026-11-01` |
+| `load_version` | Version of the load code | `1.0.0` |
+| `database` | Target database file | `blockflow.db` |
+| `status` | Result: `LOADED` or `FAILED` | `LOADED` |
+| `attempts` | Number of load attempts (1 plus any retries) | 1 |
+| `load_start`, `load_end` | When the load started and ended | `2026-11-28 22:05:35` to `2026-11-28 22:05:35` |
+| `load_duration_seconds` | Time taken | 0.1 |
+| `tables.<name>.mode` | Table name and load type | `insert if not already present` |
+| `tables.<name>.rows_received` | Rows received from transformation | 3 |
+| `tables.<name>.rows_before`, `rows_after` | Rows in the table before and after the load | 0 and 3 |
+| `tables.<name>.inserted` | New rows written | 3 |
+| `tables.<name>.already_present` | Rows that already existed and were skipped | 0 |
+| `row_counts_after_commit` | Row count of each table on a new connection | `stocks: 3, sales: 3, expenses: 3` |
+| `verification` | Result of the post-load checks (`PASS` or `FAIL`) | `PASS` |
+| `error_message` | Failure reason, starting with the error type | `NONE` |
+
+Notes on the required items:
+
+- **Records updated.** The normal write path only inserts, so no rows are updated. A row that already exists is counted in `already_present`.
+- **Records rejected or failed.** A load either completes or is rolled back as a whole, so there are no partial rejections. A failed batch has `status = FAILED` and the reason in `error_message`, for example `INPUT_HANDOVER_FAILED`, `LoadError`, `IntegrityError`, or `OperationalError`.
+- **Pre-load result.** It is not a separate field. A failed pre-load check appears as `status = FAILED` with the check's reason in `error_message`.
+
+**Pipeline-level record.** Every run is also recorded by the pipeline audit in the audit file `audit/pipeline_<timestamp>.json` and in the SQLite tables `pipeline_runs` (one row per run) and `pipeline_stage_runs` (one row per stage, including `load`), where the load stage shows records in, records passed, and its status. The `batch_id` joins the Load record to the Extraction and Transformation records.
+
+**How the metadata and logs are used**
+
+| Use | How |
+|---|---|
+| Monitoring | The terminal line `Pipeline: ... Load: LOADED` and `python pipeline_audit.py --history 5` show the latest results. The Prefect dashboard shows each run's state and logs. |
+| Troubleshooting | The `error_message` and the load log (including the roll-back line) give the reason and the stage. |
+| Auditing | The audit JSON and the pipeline tables record who-what-when for every batch, with counts. |
+| Data lineage | `batch_id`, `transform_run_id`, and `extraction_run_id` link a loaded row's date back to the source file and every run that handled it. |
+| Recovery | The `status` and `error_message` show whether the database was changed. A `FAILED` load changed nothing, so the day is rerun with `--date`. |
+
+---
+
+## 7. Log Retention, Rejected Data, and Access
+
+### 7.1 Storage and Retention
+
+| Record | Location | Retention | Justification |
+|---|---|---|---|
+| Operational log (plain text) | `Pipeline/logs/load_<timestamp>.log`, plus Prefect's own log storage | 12 months | Covers a full year of troubleshooting history, consistent with the earlier stages |
+| Audit summary | `Pipeline/audit/load_<timestamp>.json` and the pipeline records in `blockflow.db` | 36 months | The data is sales and financial records, so audit records are kept longer than operational logs |
+| Records rejected during loading | None are written. Load rejects nothing by itself: a failed batch is rolled back completely and the source rows stay in the source CSV in `entry/` for the rerun | Not applicable | Rows rejected earlier by Transform are in `Pipeline/rejected/` and follow the Stage 2 retention (12 months) |
+
+### 7.2 Access Permissions
+
+| Role | Read | Write | Delete |
+|---|---|---|---|
+| Owner | Yes | Yes | Yes, after the retention period |
+| Staff | No | No | No |
+| Pipeline run | Yes (`blockflow.db`) | Create and write the database and the log files | No |
+
+Access is enforced with operating-system file permissions on `blockflow.db`, `logs/`, and `audit/`, matching the standalone PC design.
+
+### 7.3 Archiving and Deletion
+
+- **Archiving:** on the 1st of each month at 1:00 AM (Asia/Manila), the monthly housekeeping run compresses the previous month's logs and audit summaries into `archive/logs_YYYYMM.zip` and `archive/audit_YYYYMM.zip`. Each archive is re-opened and checked before the original files are removed.
+- **Deletion:** archives are deleted only after their retention period (12 months for logs, 36 months for audit summaries). Files of an unresolved batch (held for review, rejected, failed, or not yet loaded) and files listed in `housekeeping_hold.txt` are never archived or deleted. Every deletion is written to `audit/housekeeping_audit.jsonl`, which is never deleted.
+- **Backup of the target:** there is no automatic snapshot of `blockflow.db`. The batch transaction already protects each load. The Owner copies `blockflow.db` before any schema change or manual correction of the data.
+
+**Requirement met:** logs are not deleted before the defined period or while they are needed for troubleshooting, auditing, or recovery.
+
+---
+
+## 8. Load Acceptance, Rollback, and Completion Rules
+
+### 8.1 Acceptance Rules
+
+| Rule | Validation condition | Acceptance criteria | Pipeline action | Decision mode | Responsible person |
+|---|---|---|---|---|---|
+| Automatic approval | All pre-load checks pass, and all post-load checks pass for every table | No critical failure; the post-commit counts equal the verified counts | `COMMIT`, record `LOADED`, mark the load stage complete | Automatic | None. The Prefect flow decides |
+| Manual review | Not used in Load. Review happens before Load: an extraction or transformation with warnings is held and never reaches Load. | Not applicable | The Owner approves or reruns with `--accept-warnings`, and Load then runs | Manual (upstream) | Owner |
+| Rejection or failure | Any critical pre-load or post-load check fails, or the load exceeds 30 minutes | One or more critical failures | `ROLLBACK`, record `FAILED`, stop the pipeline run as `FAILURE` | Automatic at detection | Owner fixes the cause and reruns |
+| Completion and handover | The load is `LOADED` | Committed and verified | Report the final status and counts; the data is available in `blockflow.db` | Automatic | None |
+
+**Retries.** Only a locked, busy, or interrupted database (`sqlite3.OperationalError`) is retried: up to **3 retries, 60 seconds apart** (4 attempts in total). A data or verification error is not retried, because the same data would fail again.
+
+**Rollback.** A failed attempt always ends in `ROLLBACK`, so each attempt starts from the unchanged database.
+
+**Notification.** When a batch fails, the Owner is notified through the terminal message `Pipeline: FAILURE`, the error in the run log and the load audit JSON, the pipeline history (`pipeline_audit.py --history`), and the Prefect dashboard run. No email or chat message is sent.
+
+**Completion.** A completed load reports: status `LOADED`, the received, inserted, and already-present counts per table, the row counts after commit, and the duration. Downstream users read the data directly from `blockflow.db`; there is no automatic notification that new data exists. The Owner shares the result by running `pipeline_audit.py --history`.
+
+### 8.2 Decision Rules
+
+| Overall condition | Acceptance decision | Pipeline action |
+|---|---|---|
+| All tables PASS | LOADED (approved) | Commit, mark batch complete |
+| Any critical failure | FAILED (rejected) | Roll back, retry only a locked database, otherwise stop |
+
+Load has no non-critical warnings, so it has no MANUAL REVIEW decision of its own.
+
+**Example validation summary** (one clean batch, `BATCH_20261101`)
+
+| Validation summary | Result |
+|---|---|
+| stocks load | PASS (3 received, 3 inserted) |
+| sales load | PASS (3 received, 3 inserted) |
+| expenses load | PASS (3 received, 3 inserted) |
+| Overall Load | LOADED |
+
+---
+
+## 9. Common Load Problems and Mitigation
+
+| Problem | Possible cause | Impact | Mitigation |
+|---|---|---|---|
+| Duplicate rows after a rerun | The same batch is run again | Inflated sales and stock totals | The write logic is idempotent: existing rows are skipped and a rerun reports `inserted 0` |
+| Foreign key violation | A `recorded_by` or `stock_id` that does not exist in the database | The row cannot be linked to its parent | Transform rejects such rows (C-08). `PRAGMA foreign_keys = ON` and `foreign_key_check` roll back the batch if one remains. Parents load before children |
+| Partial load after a crash | The program or PC stops during the load | Inconsistent data | One transaction for the whole batch. Anything not committed is rolled back |
+| Database locked | A viewer with an open edit, or another run, holds the write lock | The load times out | The load waits up to 30 seconds, retries up to 3 times 60 seconds apart, and the flow allows only one active run. Close database viewers while the pipeline runs |
+| Older `blockflow.db` with a different schema | A table or column was renamed or is missing | Write errors | The schema check fails the batch before any write, naming the table and missing column. Existing tables are never altered automatically |
+| Post-commit count mismatch | Data changed by another program right after the commit | The recount differs from the verified count | The run is marked FAILED with the counts in `error_message`. The Owner inspects the table before rerunning |
+| Disk full or file not writable | No storage space or permission on `blockflow.db` | The write fails | The batch is rolled back, the run fails with the error message, and the day is rerun after the space or permission is fixed |
+| Two genuinely identical records in different batches | Same customer, shop, quantity, price, and time in two different days' files | The second row would be treated as already present | The date column is part of the match, so rows from different days never match. Identical rows within one day are removed by Transform (C-07) |
+| Load runs too long | Data volume grows | The daily flow overruns | The 30-minute timeout fails the run. Daily volume is small, so the load takes well under 1 second. For larger volume, loads can be done in chunks |
